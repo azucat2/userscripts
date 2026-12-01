@@ -1,0 +1,113 @@
+name: Weekly UserScript Check
+
+on:
+  schedule:
+    # Run every Saturday at 00:00 UTC (09:00 JST)
+    - cron: "0 0 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-userscripts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build prompt from UserScripts
+        id: prep
+        run: |
+          cat << 'EOF' > /tmp/prompt.txt
+          Review the UserScript source files (*.user.js) provided below.
+          CRITICAL CONSTRAINT: Do NOT invoke any tools, search files, or modify any files. Analyze ONLY the provided text below and output the review report in Japanese.
+
+          Review Criteria:
+          1. Fragile dependencies on external site DOM structures, CSS selectors, or attributes likely to break on site updates (e.g., YouTube).
+          2. Edge cases in SPA navigation, asynchronous/lazy DOM rendering (e.g., MutationObserver usage), and event listener timing.
+          3. Compatibility and best practices regarding modern userscript managers (Tampermonkey / Violentmonkey) and browser APIs.
+          4. Concrete refactoring suggestions and defensive code snippets for high-risk sections.
+
+          Output Format:
+          - Write the full review report in clean Markdown in Japanese.
+          - At the very end of your response, output one of the following exact lines to indicate whether actionable fixes are required:
+            NEEDS_ISSUE: true
+            (or)
+            NEEDS_ISSUE: false
+
+          Target Source Code:
+          EOF
+
+          FOUND=0
+          while IFS= read -r file; do
+            FOUND=1
+            echo "===== FILE: $file =====" >> /tmp/prompt.txt
+            cat "$file" >> /tmp/prompt.txt
+            echo "" >> /tmp/prompt.txt
+          done < <(find . -name "*.user.js" -not -path '*/.*' | sort)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "prompt<<__EOF__"
+              cat /tmp/prompt.txt
+              echo "__EOF__"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Gemini 4 Hydrogen analysis
+        id: gemini
+        if: steps.prep.outputs.has_files == 'true'
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-4-hydrogen
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_model: gemini-4-hydrogen
+          prompt: ${{ steps.prep.outputs.prompt }}
+
+      - name: Write report to Job Summary
+        if: steps.prep.outputs.has_files == 'true'
+        env:
+          REPORT: ${{ steps.gemini.outputs.response }}
+        run: |
+          {
+            echo "## Weekly UserScript Review Report"
+            echo ""
+            echo "$REPORT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Issue if action is required
+        if: steps.prep.outputs.has_files == 'true' && steps.gemini.outputs.response != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ steps.gemini.outputs.response }}
+        run: |
+          if ! printf '%s\n' "$REPORT" | grep -qE 'NEEDS_ISSUE:\s*true'; then
+            echo "No actionable fixes required (NEEDS_ISSUE is not true). Skipping issue creation/update."
+            exit 0
+          fi
+
+          RUN_DATE=$(date -u +'%Y-%m-%d')
+          EXISTING_ISSUE=$(gh issue list \
+            --state open \
+            --json number,title \
+            --jq '[.[] | select(.title | startswith("[Weekly Check]"))][0].number // empty')
+
+          if [ -z "$EXISTING_ISSUE" ]; then
+            gh issue create \
+              --title "[Weekly Check] UserScriptの改善・修正提案 (${RUN_DATE})" \
+              --body "$REPORT"
+          else
+            {
+              echo "### 追記レポート (${RUN_DATE})"
+              echo ""
+              echo "$REPORT"
+            } | gh issue comment "$EXISTING_ISSUE" --body-file -
+          fi
